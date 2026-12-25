@@ -14,6 +14,12 @@ extern void set_settings_bg(bool enable);
 extern void load_home_screen();
 extern lv_obj_t* create_back_header(lv_obj_t *parent, const char *title_text, lv_event_cb_t custom_back_cb);
 extern lv_obj_t* create_app_header(lv_obj_t *parent, const char *title_text);
+extern void speaker_play_click();
+extern void speaker_play_error();
+extern void speaker_play_game_pop();
+extern void speaker_play_game_jump();
+extern void speaker_play_game_over();
+extern void speaker_play_game_win();
 
 static inline const char* gp_tr(const char *en, const char *ru, const char *uk, const char *de) {
     if (current_lang == 1) return ru;
@@ -270,12 +276,14 @@ static void inv_tick() {
                     inv_best = inv_score;
                     prefs.putInt("inv_best", inv_best);
                 }
+                speaker_play_game_pop();
                 alive_cnt--;
             }
         }
     }
 
     if (alive_cnt <= 0) {
+        speaker_play_game_win();
         inv_spawn_wave(inv_wave + 1);
         inv_sync_visuals();
         return;
@@ -292,6 +300,7 @@ static void inv_tick() {
     if (max_y >= INV_SHIP_Y - 2) {
         inv_over = true;
         inv_in_game = false;
+        speaker_play_game_over();
         load_invaders_app();
         return;
     }
@@ -321,8 +330,11 @@ static void inv_tick() {
             if (inv_lives <= 0) {
                 inv_over = true;
                 inv_in_game = false;
+                speaker_play_game_over();
                 load_invaders_app();
                 return;
+            } else {
+                speaker_play_error();
             }
         }
     }
@@ -587,6 +599,7 @@ static void tet_spawn() {
     if (!tet_fits(tet_cur_t, tet_cur_r, tet_cur_x, tet_cur_y)) {
         tet_over = true;
         tet_in_game = false;
+        speaker_play_game_over();
         load_tetris_app();
     }
 }
@@ -671,6 +684,8 @@ static void tet_lock_and_clear() {
             tet_best = tet_score;
             prefs.putInt("tet_best", tet_best);
         }
+        if (cleared >= 3) speaker_play_game_win();
+        else speaker_play_game_pop();
     }
     tet_spawn();
 }
@@ -1087,6 +1102,7 @@ void load_mines_app() {
         if (mn_open[r][c]) return;
         if (mn_flag_mode) {
             mn_flag[r][c] = !mn_flag[r][c];
+            speaker_play_click();
             load_mines_app();
             return;
         }
@@ -1094,6 +1110,7 @@ void load_mines_app() {
         if (mn_mine[r][c]) {
             mn_over = true;
             mn_in_game = false;
+            speaker_play_game_over();
             load_mines_app();
             return;
         }
@@ -1103,6 +1120,9 @@ void load_mines_app() {
             mn_best_wins++;
             prefs.putInt("mn_wins", mn_best_wins);
             mn_in_game = false;
+            speaker_play_game_win();
+        } else {
+            speaker_play_game_jump();
         }
         load_mines_app();
     }, LV_EVENT_VALUE_CHANGED, NULL);

@@ -1,4 +1,4 @@
-# OrbitalOS 2.0 — Mobile OS for ESP32 CYD
+# OrbitalOS 2.0 — ESP32 CYD Edition
 
 <p align="center">
   <img src="screenshots/lock.png" width="160" alt="Lock Screen" />
@@ -8,7 +8,9 @@
   <img src="screenshots/weather.png" width="160" alt="Weather" />
 </p>
 
-Turn a cheap yellow **ESP32-2432S028R (CYD)** display board into a pocket mini-smartphone with **LVGL 8.3**, **Telegram**, **Gemini AI**, utilities, **7 built-in games**, and **Wi-Fi OTA updates**.
+Exclusively configured for the **ESP32-2432S028R (Cheap Yellow Display / CYD)** board — compiled with `-D ORBITAL_CYD_LITE` (excludes LymoPhone Proto-1 exclusive battery ADC & speaker amplifier hardware code).
+
+Turn a cheap yellow CYD board into a pocket mini-smartphone with **LVGL 8.3**, **Telegram**, **Gemini AI**, utilities, **7 built-in games**, and **Wi-Fi OTA updates**.
 
 ## Quick Install (15 seconds — Windows)
 1. Download **`OrbitalOS_2.0_CYD_AutoFlasher.zip`** from Releases.
@@ -22,24 +24,30 @@ Turn a cheap yellow **ESP32-2432S028R (CYD)** display board into a pocket mini-s
   - **Method 1 (no touch needed):** hold the **BOOT** button for **2 seconds** to switch to the next revision profile.
   - **Method 2:** go to **Settings → Display → Panel: CYD v1 / v2**.
 
-## Key Features
-- **UI & System:** Lock screen with notifications, 3 home desktops, Quick Panel, Always-On Display, dark theme, 4 languages (`EN / RU / UK / DE`), battery & resource monitors.
+## Key Features (CYD Edition)
+- **UI & System:** Lock screen with notifications, 3 home desktops, Quick Panel, Always-On Display, dark theme, 4 languages (`EN / RU / UK / DE`), resource monitor.
 - **Connected Apps:** Telegram client (cloud bridge, channels, 2FA, photos), Gemini AI assistant, Weather, Wikipedia, Reddit.
 - **Productivity & Tools:** Gallery, File Manager (`LittleFS` + `SD Card`), LymoxIdea Notes & Calendar, Tasks, LymoxPaint, LymoxTranslate, LymoxGuard, Calculator.
 - **7 Built-in Games:** Tetris, Snake, 2048, Flappy, Space Invaders, Minesweeper, Breaker.
 - **OTA Updates:** Wireless firmware updates over Wi-Fi straight from Settings.
 
+## Build from Source (PlatformIO)
+```bash
+cd firmware
+pio run -e cyd
+```
+This builds **strictly** the CYD Edition (`-D ORBITAL_CYD_LITE`, displays `ESP32 CYD Edition` in *About*).
+
 ## Repository Structure
-- `firmware/` — PlatformIO project sources (`main.cpp`, app headers, LVGL fonts, `platformio.ini`, `partitions_ota.csv`)
-  - *Note:* Supply your board's `LGFX_CYD.hpp` display configuration when compiling from source.
+- `firmware/` — CYD-only PlatformIO project (`platformio.ini`, `partitions_ota.csv`, `include/` with `LGFX_CYD.hpp`, `lv_conf.h`, app headers, `src/main.cpp`, LVGL fonts)
 - `flasher/` — `LymoAutoFlasher.bat`, `auto_flash_cyd.py`, `README.txt`
 - `screenshots/` — Real device UI previews
 
 ---
 
-# OrbitalOS 2.0 (Русский)
+# OrbitalOS 2.0 — ESP32 CYD Edition (Русский)
 
-Мобильная ОС для дешёвой жёлтой платы **ESP32-2432S028R (CYD)** с сенсорным интерфейсом **LVGL 8.3**, **Telegram**, **Gemini AI**, утилитами, **7 встроенными играми** и **обновлениями по Wi-Fi (OTA)**.
+Эксклюзивная сборка для платы **ESP32-2432S028R (Cheap Yellow Display / CYD)** с флагом **`-D ORBITAL_CYD_LITE`** (без аппаратных модулей батареи/динамика от LymoPhone Proto-1; в разделе «О системе» отображается **ESP32 CYD Edition**).
 
 ### Установка за 15 секунд
 1. Скачай `OrbitalOS_2.0_CYD_AutoFlasher.zip` из Releases.

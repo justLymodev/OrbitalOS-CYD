@@ -2253,6 +2253,7 @@ static String gemini_post_body(const String &body) {
     };
     static const int GEM_MODEL_COUNT = 4;
     static int gem_active_model = 0;
+    static int gem_route = 0; // 0=Google direct, 1=Cloudflare Worker, 2=Render Bridge
 
     unsigned long t_wait = millis();
     while (web_tls_busy && millis() - t_wait < 4000) delay(25);
@@ -2260,6 +2261,7 @@ static String gemini_post_body(const String &body) {
     WiFi.setSleep(false);
     int code = 0;
     String resp = "";
+    int route_switches = 0;
     for (int attempt = 0; attempt < GEM_MODEL_COUNT; attempt++) {
         resp = "";
         int idx = (gem_active_model + attempt) % GEM_MODEL_COUNT;
@@ -2270,11 +2272,12 @@ static String gemini_post_body(const String &body) {
             return "Low RAM for TLS";
         }
         client->setInsecure();
-        client->setHandshakeTimeout(12);
-        client->setTimeout(25);
+        client->setHandshakeTimeout(gem_route == 2 ? 15 : 12);
+        client->setTimeout(gem_route == 2 ? 30 : 25);
 
-        Serial.printf("[Gemini] try=%s heap=%u blk=%u\n",
+        Serial.printf("[Gemini] try=%s route=%d heap=%u blk=%u\n",
                       GEM_MODELS[idx],
+                      gem_route,
                       (unsigned)ESP.getFreeHeap(),
                       (unsigned)ESP.getMaxAllocHeap());
 
@@ -2282,10 +2285,15 @@ static String gemini_post_body(const String &body) {
             HTTPClient http;
             http.useHTTP10(true);
             http.setReuse(false);
-            http.setTimeout(25000);
+            http.setTimeout(gem_route == 2 ? 30000 : 25000);
             http.setUserAgent("OrbitalOS-ESP32/2.0");
 
-            String url = String("https://generativelanguage.googleapis.com/v1beta/models/") +
+            const char *gem_host = (gem_route == 2)
+                ? "https://lymophone-tg-bridge.onrender.com/gemini"
+                : ((gem_route == 1)
+                    ? "https://lymo-gemini-proxy.zatsm1kaa.workers.dev"
+                    : "https://generativelanguage.googleapis.com");
+            String url = String(gem_host) + "/v1beta/models/" +
                          GEM_MODELS[idx] + ":generateContent?key=" + gem_api_key;
             if (!http.begin(*client, url)) {
                 client->stop();
@@ -2310,6 +2318,15 @@ static String gemini_post_body(const String &body) {
         if (code == 200) {
             gem_active_model = idx;
             break;
+        }
+        if (gem_route < 2 && route_switches < 2 &&
+            (code < 0 || ((code == 400 || code == 403) && resp.indexOf("location") >= 0))) {
+            gem_route++;
+            route_switches++;
+            Serial.printf("[Gemini] switching fallback route -> %d\n", gem_route);
+            attempt--;
+            delay(150);
+            continue;
         }
         if (code < 0) {
             delay(350);
@@ -3041,7 +3058,7 @@ void load_gemini_app() {
 // ============================================================================
 // 4. TELEGRAM MESSENGER (Фото, история чатов, закреп, подпись имён, корзина, @юз, AI)
 // ============================================================================
-#define TG_MAX_CHATS 8
+#define TG_MAX_CHATS 18
 #define TG_MAX_MSGS  12
 
 struct TgMsg {
@@ -3102,8 +3119,13 @@ static int64_t tg_bridge_last_id = 0;
 static bool tg_bridge_need_chats = false;
 static bool tg_bridge_need_msgs = false;
 static String tg_bridge_msgs_cid = "";
-static int tg_bridge_action = 0; // 0=none, 1=health, 2=phone, 3=code, 4=2fa_pwd, 5=logout
+static int tg_bridge_action = 0; // 0=none, 1=health, 2=phone, 3=code, 4=2fa_pwd, 5=logout, 6=qr_start
 static String tg_bridge_arg = "";
+static bool tg_qr_active = false;
+static int tg_qr_size = 0;
+static uint8_t tg_qr_bits[256];
+static unsigned long tg_qr_last_poll_ms = 0;
+static String tg_code_via = "";
 static bool tg_poll_requested = false;
 
 static volatile bool tg_bg_busy = false;
@@ -3969,6 +3991,8 @@ static void tg_bridge_auth_phone_sync(const String &phone) {
         tg_input_mode = 0;
         tg_bridge_need_chats = true;
     } else if (st == "code_sent") {
+        tg_code_via = "";
+        web_json_get_str(resp, "via", tg_code_via, 0, NULL, 24);
         tg_bridge_status = "";
         tg_settings_open = false;
         tg_input_mode = 7;
@@ -4065,7 +4089,109 @@ static void tg_bridge_auth_logout_sync() {
     tg_bridge_last_id = 0;
     tg_chat_count = 0;
     tg_open_chat = -1;
+    tg_qr_active = false;
+    tg_qr_size = 0;
+    tg_code_via = "";
     tg_bridge_status = web_tr("Logged out", "Вышел из аккаунта", "Вихід виконано", "Abgemeldet");
+}
+
+static int tg_hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+static void tg_bridge_auth_qr_start_sync() {
+    String resp;
+    int code = 0;
+    if (!tg_bridge_http_req("POST", "/auth/qr/start", "{}", resp, code, 25000)) {
+        tg_bridge_status = web_tr("No connection to Bridge", "Нет связи с сервером", "Немає зв'язку з сервером", "Keine Verbindung");
+        tg_qr_active = true;
+        tg_qr_size = 0;
+        return;
+    }
+    String st = "";
+    web_json_get_str(resp, "status", st, 0, NULL, 24);
+    int sz = (int)web_json_get_i64(resp, "size", 0);
+    String bits_hex = "";
+    web_json_get_str(resp, "bits", bits_hex, 0, NULL, 600);
+    if (st == "qr_ready" && sz >= 21 && sz <= 45) {
+        int need_bytes = (sz * sz + 7) / 8;
+        if (need_bytes <= (int)sizeof(tg_qr_bits) && (int)bits_hex.length() >= need_bytes * 2) {
+            for (int i = 0; i < need_bytes; i++) {
+                int hi = tg_hex_nibble(bits_hex[i * 2]);
+                int lo = tg_hex_nibble(bits_hex[i * 2 + 1]);
+                tg_qr_bits[i] = (uint8_t)(((hi >= 0 ? hi : 0) << 4) | (lo >= 0 ? lo : 0));
+            }
+            tg_qr_size = sz;
+            tg_qr_active = true;
+            tg_qr_last_poll_ms = millis();
+            tg_bridge_status = "";
+            return;
+        }
+    }
+    String err = "";
+    web_json_get_str(resp, "error", err, 0, NULL, 70);
+    if (code == 404 && err.length() == 0) {
+        err = web_tr("Update tg_bridge on Render!", "Обнови tg_bridge на сервере!", "Онови tg_bridge на сервері!", "tg_bridge updaten!");
+    }
+    tg_bridge_status = err.length() > 0 ? web_sanitize_utf8(err) : "QR error";
+    tg_qr_active = true;
+    tg_qr_size = 0;
+}
+
+static bool tg_bridge_auth_qr_poll_sync() {
+    String resp;
+    int code = 0;
+    if (!tg_bridge_http_req("GET", "/auth/qr/poll", "", resp, code, 8000)) {
+        return false;
+    }
+    String st = "";
+    web_json_get_str(resp, "status", st, 0, NULL, 24);
+    if (st == "authorized") {
+        tg_bridge_auth_ok = true;
+        String usr = "", sess = "";
+        web_json_get_str(resp, "user", usr, 0, NULL, 40);
+        if (web_json_get_str(resp, "session", sess, 0, NULL, 600) && sess.length() >= 16) {
+            tg_bridge_session = sess;
+            tg_save_bridge_cfg();
+        }
+        tg_bridge_user = web_sanitize_utf8(usr);
+        tg_bridge_status = "";
+        tg_bridge_hint = "";
+        tg_qr_active = false;
+        tg_qr_size = 0;
+        tg_settings_open = false;
+        tg_input_mode = 0;
+        tg_bridge_need_chats = true;
+        return true;
+    }
+    if (st == "2fa_required") {
+        String h = "";
+        web_json_get_str(resp, "hint", h, 0, NULL, 48);
+        tg_bridge_hint = web_sanitize_utf8(h);
+        tg_bridge_status = "";
+        tg_qr_active = false;
+        tg_qr_size = 0;
+        tg_settings_open = false;
+        tg_input_mode = 8;
+        return true;
+    }
+    if (st == "expired") {
+        tg_qr_size = 0;
+        tg_bridge_status = web_tr("Refreshing QR...", "Обновление QR...", "Оновлення QR...", "QR aktualisieren...");
+        tg_bridge_action = 6;
+        return true;
+    }
+    if (st == "error") {
+        String err = "";
+        web_json_get_str(resp, "error", err, 0, NULL, 70);
+        tg_bridge_status = err.length() > 0 ? web_sanitize_utf8(err) : "QR error";
+        tg_qr_size = 0;
+        return true;
+    }
+    return false;
 }
 
 static bool tg_save_http_jpg_to_gallery(HTTPClient &http, bool &out_too_big, String &saved_spec) {
@@ -4179,7 +4305,7 @@ static String tg_bridge_download_photo_sync(const String &cid, int64_t mid, bool
 static bool tg_bridge_sync_chats_sync() {
     String resp;
     int code = 0;
-    if (!tg_bridge_http_req("GET", "/chats?limit=8", "", resp, code, 6000) || code != 200) {
+    if (!tg_bridge_http_req("GET", "/chats?limit=18", "", resp, code, 8000) || code != 200) {
         return false;
     }
     if (resp.indexOf("\"ok\":true") < 0) return false;
@@ -5290,7 +5416,15 @@ static void telegram_loop_tick() {
         else if (act == 3) tg_bridge_auth_code_sync(arg);
         else if (act == 4) tg_bridge_auth_password_sync(arg);
         else if (act == 5) tg_bridge_auth_logout_sync();
+        else if (act == 6) tg_bridge_auth_qr_start_sync();
         force_auth_ui = true;
+    }
+
+    if (tg_screen_active && tg_qr_active && tg_qr_size > 0 && !tg_bridge_auth_ok &&
+        tg_bridge_action == 0 && !web_tls_busy && !ota_web_active && WiFi.status() == WL_CONNECTED &&
+        (millis() - tg_qr_last_poll_ms >= 2500UL)) {
+        tg_qr_last_poll_ms = millis();
+        if (tg_bridge_auth_qr_poll_sync()) force_auth_ui = true;
     }
 
     if (tg_mode == 1 && tg_bridge_auth_ok && tg_bridge_need_chats && !web_tls_busy && !ota_web_active && WiFi.status() == WL_CONNECTED) {
@@ -5319,7 +5453,10 @@ static void telegram_loop_tick() {
 
         lv_timer_handler();
         bool sent_ok = tg_api_send_message_sync(q_cid, q_txt, q_uname);
-        if (sent_ok) tg_last_poll_ms = 0;
+        if (sent_ok) {
+            tg_last_poll_ms = 0;
+            speaker_play_send();
+        }
         if (!sent_ok && !tg_send_need_start_hint && tg_send_err_buf[0] != '\0') {
             int cidx = (tg_open_chat >= 0 && tg_open_chat < tg_chat_count) ? tg_open_chat : -1;
             if (cidx >= 0) {
@@ -5468,7 +5605,7 @@ static void telegram_loop_tick() {
         }
     }
 
-    if (tg_screen_active && (force_auth_ui || (ui_needs_refresh && tg_input_mode == 0 && !tg_photo_picker_open && !tg_settings_open))) {
+    if (tg_screen_active && (force_auth_ui || (ui_needs_refresh && tg_input_mode == 0 && !tg_photo_picker_open && !tg_settings_open && !tg_qr_active))) {
         load_telegram_app();
     }
 
@@ -5478,7 +5615,7 @@ static void telegram_loop_tick() {
         !tg_has_queued_msg && !tg_has_queued_photo_prep && !tg_photo_sending &&
         !tg_dl_in_progress && tg_queued_dl_chat < 0 &&
         !tg_has_pending_photo && tg_bridge_action == 0 && WiFi.status() == WL_CONNECTED &&
-        tg_input_mode == 0 && !tg_photo_picker_open && !tg_settings_open) {
+        tg_input_mode == 0 && !tg_photo_picker_open && !tg_settings_open && !tg_qr_active) {
         can_poll = (tg_mode == 1) ? (tg_bridge_url.length() >= 8 && tg_bridge_auth_ok) : tg_token_loaded;
     }
 
@@ -5515,6 +5652,40 @@ static void telegram_loop_tick() {
                 }
             } else {
                 tg_api_poll_updates_sync();
+            }
+        }
+    }
+}
+
+static void tg_qr_draw_cb(lv_event_t *e) {
+    if (tg_qr_size < 21 || tg_qr_size > 45) return;
+    lv_obj_t *obj = lv_event_get_target(e);
+    lv_draw_ctx_t *draw_ctx = lv_event_get_draw_ctx(e);
+    if (!obj || !draw_ctx) return;
+
+    int card_w = lv_area_get_width(&obj->coords);
+    int cell = (card_w - 12) / tg_qr_size;
+    if (cell < 2) cell = 2;
+    int qr_px = cell * tg_qr_size;
+    int ox = obj->coords.x1 + (card_w - qr_px) / 2;
+    int oy = obj->coords.y1 + (card_w - qr_px) / 2;
+
+    lv_draw_rect_dsc_t rdsc;
+    lv_draw_rect_dsc_init(&rdsc);
+    rdsc.bg_color = lv_color_hex(0x000000);
+    rdsc.bg_opa = LV_OPA_COVER;
+
+    for (int r = 0; r < tg_qr_size; r++) {
+        int base = r * tg_qr_size;
+        for (int c = 0; c < tg_qr_size; c++) {
+            int idx = base + c;
+            if ((tg_qr_bits[idx >> 3] >> (7 - (idx & 7))) & 1) {
+                lv_area_t ca;
+                ca.x1 = (lv_coord_t)(ox + c * cell);
+                ca.y1 = (lv_coord_t)(oy + r * cell);
+                ca.x2 = (lv_coord_t)(ca.x1 + cell - 1);
+                ca.y2 = (lv_coord_t)(ca.y1 + cell - 1);
+                lv_draw_rect(draw_ctx, &rdsc, &ca);
             }
         }
     }
@@ -5664,8 +5835,34 @@ void load_telegram_app() {
             lv_obj_set_style_text_color(ul, lv_color_hex(tg_in_txt), 0);
             lv_obj_center(ul);
 
+            if (!tg_bridge_auth_ok) {
+                lv_obj_t *b_qr = lv_btn_create(sc);
+                lv_obj_set_size(b_qr, 206, 30);
+                lv_obj_set_style_bg_color(b_qr, lv_color_hex(0x0D9488), 0);
+                lv_obj_set_style_radius(b_qr, 8, 0);
+                lv_obj_set_style_shadow_width(b_qr, 0, 0);
+                lv_obj_add_event_cb(b_qr, [](lv_event_t *e) {
+                    if (tg_bridge_url.length() < 8) {
+                        tg_bridge_status = web_tr("Set Bridge URL first!", "Сначала укажи адрес сервера!", "Спочатку вкажи URL!", "Erst URL setzen!");
+                        tg_request_ui_refresh();
+                    } else {
+                        tg_settings_open = false;
+                        tg_qr_active = true;
+                        tg_qr_size = 0;
+                        tg_bridge_status = "";
+                        tg_bridge_action = 6;
+                        tg_request_ui_refresh();
+                    }
+                }, LV_EVENT_CLICKED, NULL);
+                lv_obj_t *qrl = lv_label_create(b_qr);
+                lv_label_set_text(qrl, web_tr("Sign In with QR Code", "Войти по QR-коду", "Увійти за QR-кодом", "Mit QR-Code anmelden"));
+                lv_obj_set_style_text_font(qrl, &lv_font_montserrat_12, 0);
+                lv_obj_set_style_text_color(qrl, lv_color_hex(0xFFFFFF), 0);
+                lv_obj_center(qrl);
+            }
+
             lv_obj_t *b_auth = lv_btn_create(sc);
-            lv_obj_set_size(b_auth, 206, 32);
+            lv_obj_set_size(b_auth, 206, 30);
             lv_obj_set_style_bg_color(b_auth, lv_color_hex(tg_bridge_auth_ok ? 0x991B1B : 0x2AABEE), 0);
             lv_obj_set_style_radius(b_auth, 8, 0);
             lv_obj_set_style_shadow_width(b_auth, 0, 0);
@@ -5679,6 +5876,8 @@ void load_telegram_app() {
                     tg_request_ui_refresh();
                 } else {
                     tg_settings_open = false;
+                    tg_qr_active = false;
+                    tg_code_via = "";
                     tg_input_mode = 6;
                     tg_bridge_status = "";
                     tg_request_ui_refresh();
@@ -5880,6 +6079,86 @@ void load_telegram_app() {
         return;
     }
 
+    // 0B. Экран входа по QR-коду (сканировать в Telegram -> Настройки -> Устройства)
+    if (tg_qr_active) {
+        create_back_header(app_container, web_tr("QR Sign In", "QR Вход", "QR Вхід", "QR-Login"), [](lv_event_t *e) {
+            tg_qr_active = false;
+            tg_qr_size = 0;
+            tg_request_ui_refresh();
+        });
+
+        lv_obj_t *qr_card = lv_obj_create(app_container);
+        lv_obj_set_size(qr_card, 164, 164);
+        lv_obj_align(qr_card, LV_ALIGN_TOP_MID, 0, 34);
+        lv_obj_set_style_bg_color(qr_card, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_border_width(qr_card, 0, 0);
+        lv_obj_set_style_radius(qr_card, 10, 0);
+        lv_obj_set_style_pad_all(qr_card, 6, 0);
+        lv_obj_clear_flag(qr_card, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+        if (tg_qr_size >= 21 && tg_qr_size <= 45) {
+            lv_obj_add_event_cb(qr_card, tg_qr_draw_cb, LV_EVENT_DRAW_MAIN_END, NULL);
+        } else {
+            lv_obj_t *ql = lv_label_create(qr_card);
+            lv_label_set_text(ql, tg_bridge_status.length() > 0
+                ? tg_bridge_status.c_str()
+                : web_tr("Loading QR...", "Загрузка QR...", "Завантаження QR...", "Lade QR..."));
+            lv_label_set_long_mode(ql, LV_LABEL_LONG_WRAP);
+            lv_obj_set_width(ql, 146);
+            lv_obj_set_style_text_align(ql, LV_TEXT_ALIGN_CENTER, 0);
+            lv_obj_set_style_text_font(ql, &lv_font_montserrat_12, 0);
+            lv_obj_set_style_text_color(ql, lv_color_hex(0x18181B), 0);
+            lv_obj_center(ql);
+        }
+
+        lv_obj_t *hl = lv_label_create(app_container);
+        lv_label_set_text(hl, web_tr("TG -> Settings -> Devices -> Link", "TG -> Настройки -> Устройства -> Подкл.", "TG -> Налашт. -> Пристрої -> Підкл.", "TG -> Geräte -> Verknüpfen"));
+        lv_label_set_long_mode(hl, LV_LABEL_LONG_WRAP);
+        lv_obj_set_width(hl, 224);
+        lv_obj_set_style_text_align(hl, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_pos(hl, 8, 202);
+        lv_obj_set_style_text_font(hl, &lv_font_montserrat_12, 0);
+        lv_obj_set_style_text_color(hl, lv_color_hex(web_text_sub()), 0);
+
+        lv_obj_t *b_ref = lv_btn_create(app_container);
+        lv_obj_set_size(b_ref, 106, 28);
+        lv_obj_set_pos(b_ref, 10, 236);
+        lv_obj_set_style_bg_color(b_ref, lv_color_hex(0x0D9488), 0);
+        lv_obj_set_style_radius(b_ref, 8, 0);
+        lv_obj_set_style_shadow_width(b_ref, 0, 0);
+        lv_obj_add_event_cb(b_ref, [](lv_event_t *e) {
+            tg_qr_size = 0;
+            tg_bridge_status = "";
+            tg_bridge_action = 6;
+            tg_request_ui_refresh();
+        }, LV_EVENT_CLICKED, NULL);
+        lv_obj_t *rfl = lv_label_create(b_ref);
+        lv_label_set_text(rfl, web_tr("Refresh QR", "Обновить QR", "Оновити QR", "QR neu"));
+        lv_obj_set_style_text_font(rfl, &lv_font_montserrat_12, 0);
+        lv_obj_set_style_text_color(rfl, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_center(rfl);
+
+        lv_obj_t *b_ph = lv_btn_create(app_container);
+        lv_obj_set_size(b_ph, 106, 28);
+        lv_obj_set_pos(b_ph, 124, 236);
+        lv_obj_set_style_bg_color(b_ph, lv_color_hex(0x2AABEE), 0);
+        lv_obj_set_style_radius(b_ph, 8, 0);
+        lv_obj_set_style_shadow_width(b_ph, 0, 0);
+        lv_obj_add_event_cb(b_ph, [](lv_event_t *e) {
+            tg_qr_active = false;
+            tg_qr_size = 0;
+            tg_code_via = "";
+            tg_input_mode = 6;
+            tg_bridge_status = "";
+            tg_request_ui_refresh();
+        }, LV_EVENT_CLICKED, NULL);
+        lv_obj_t *phl = lv_label_create(b_ph);
+        lv_label_set_text(phl, web_tr("By Phone", "По номеру", "За номером", "Per Telefon"));
+        lv_obj_set_style_text_font(phl, &lv_font_montserrat_12, 0);
+        lv_obj_set_style_text_color(phl, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_center(phl);
+        return;
+    }
+
     // 1. Экраны ввода с клавиатурой (1=сообщение, 2=токен, 3=@юз, 4=контакт, 5=Bridge URL, 6=телефон, 7=код, 8=2FA пароль)
     if (tg_input_mode >= 1 && tg_input_mode <= 8) {
         const char *hdr_t = "Telegram";
@@ -5930,7 +6209,17 @@ void load_telegram_app() {
         }
 
         int ta_y = 36;
-        if (tg_input_mode == 8) {
+        if (tg_input_mode == 7 && tg_code_via.length() > 0) {
+            lv_obj_t *vlbl = lv_label_create(app_container);
+            lv_label_set_text_fmt(vlbl, "%s: %s",
+                web_tr("Code sent via", "Код отправлен в", "Код надіслано в", "Code über"), tg_code_via.c_str());
+            lv_label_set_long_mode(vlbl, LV_LABEL_LONG_DOT);
+            lv_obj_set_width(vlbl, 224);
+            lv_obj_set_pos(vlbl, 8, 32);
+            lv_obj_set_style_text_font(vlbl, &lv_font_montserrat_12, 0);
+            lv_obj_set_style_text_color(vlbl, lv_color_hex(0x38BDF8), 0);
+            ta_y = 50;
+        } else if (tg_input_mode == 8) {
             lv_obj_t *hlbl = lv_label_create(app_container);
             if (tg_bridge_hint.length() > 0) {
                 lv_label_set_text_fmt(hlbl, "%s: %s",
@@ -6710,34 +6999,82 @@ void load_telegram_app() {
     lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
 
     if (tg_mode == 1 && !tg_bridge_auth_ok) {
+        lv_obj_set_flex_align(box, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_row(box, 8, 0);
+
         lv_obj_t *info = lv_label_create(box);
         lv_label_set_text(info, web_tr(
-            "Personal Telegram (Bridge)\n\n1) Run tg_bridge.py on PC/VPS\n2) Tap below -> set Bridge URL\n3) Enter phone, code & 2FA password if set!",
-            "Личный Telegram-аккаунт\n\n1) Запусти tg_bridge.py на ПК\n2) Нажми ниже -> введи адрес Bridge\n3) Введи номер, код и облачный пароль (если есть)!",
-            "Особистий Telegram (Bridge)\n\n1) Запусти tg_bridge.py\n2) Натисни нижче та увійди!",
-            "Persönliches Telegram\n\n1) tg_bridge.py starten\n2) Unten anmelden!"
+            "Sign in to Personal Telegram.\nChoose QR Code (fastest, no SMS needed) or Phone Number:",
+            "Вход в личный Telegram.\nВыбери вход по QR-коду (без SMS и кода) или по номеру телефона:",
+            "Вхід у Telegram.\nОбери вхід за QR-кодом (без SMS) або за номером:",
+            "Telegram-Anmeldung.\nQR-Code (ohne SMS) oder Telefonnummer wählen:"
         ));
         lv_label_set_long_mode(info, LV_LABEL_LONG_WRAP);
         lv_obj_set_width(info, 224);
-        lv_obj_set_style_pad_all(info, 10, 0);
+        lv_obj_set_style_pad_top(info, 10, 0);
+        lv_obj_set_style_pad_left(info, 10, 0);
+        lv_obj_set_style_pad_right(info, 10, 0);
         lv_obj_set_style_text_font(info, &lv_font_montserrat_12, 0);
         lv_obj_set_style_text_color(info, lv_color_hex(web_text_sub()), 0);
+
+        lv_obj_t *b_qr = lv_btn_create(box);
+        lv_obj_set_size(b_qr, 208, 34);
+        lv_obj_set_style_bg_color(b_qr, lv_color_hex(0x0D9488), 0);
+        lv_obj_set_style_radius(b_qr, 10, 0);
+        lv_obj_set_style_shadow_width(b_qr, 0, 0);
+        lv_obj_add_event_cb(b_qr, [](lv_event_t *e) {
+            if (tg_bridge_url.length() < 8) {
+                tg_settings_open = true;
+            } else {
+                tg_qr_active = true;
+                tg_qr_size = 0;
+                tg_bridge_status = "";
+                tg_bridge_action = 6;
+            }
+            tg_request_ui_refresh();
+        }, LV_EVENT_CLICKED, NULL);
+        lv_obj_t *qrl = lv_label_create(b_qr);
+        lv_label_set_text(qrl, web_tr("Sign In with QR Code", "Войти по QR-коду", "Увійти за QR-кодом", "Mit QR-Code anmelden"));
+        lv_obj_set_style_text_font(qrl, &lv_font_montserrat_12, 0);
+        lv_obj_set_style_text_color(qrl, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_center(qrl);
 
         lv_obj_t *b_go = lv_btn_create(box);
         lv_obj_set_size(b_go, 208, 34);
         lv_obj_set_style_bg_color(b_go, lv_color_hex(0x2AABEE), 0);
         lv_obj_set_style_radius(b_go, 10, 0);
         lv_obj_set_style_shadow_width(b_go, 0, 0);
-        lv_obj_set_flex_align(box, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
         lv_obj_add_event_cb(b_go, [](lv_event_t *e) {
-            tg_settings_open = true;
+            if (tg_bridge_url.length() < 8) {
+                tg_settings_open = true;
+            } else {
+                tg_qr_active = false;
+                tg_code_via = "";
+                tg_input_mode = 6;
+                tg_bridge_status = "";
+            }
             tg_request_ui_refresh();
         }, LV_EVENT_CLICKED, NULL);
         lv_obj_t *gl = lv_label_create(b_go);
-        lv_label_set_text(gl, web_tr("Sign In Setup", "Настроить вход", "Налаштувати вхід", "Anmelden"));
+        lv_label_set_text(gl, web_tr("Sign In with Phone", "Войти по номеру", "Увійти за номером", "Mit Telefon anmelden"));
         lv_obj_set_style_text_font(gl, &lv_font_montserrat_12, 0);
         lv_obj_set_style_text_color(gl, lv_color_hex(0xFFFFFF), 0);
         lv_obj_center(gl);
+
+        lv_obj_t *b_set = lv_btn_create(box);
+        lv_obj_set_size(b_set, 208, 28);
+        lv_obj_set_style_bg_color(b_set, lv_color_hex(tg_row_bg), 0);
+        lv_obj_set_style_radius(b_set, 8, 0);
+        lv_obj_set_style_shadow_width(b_set, 0, 0);
+        lv_obj_add_event_cb(b_set, [](lv_event_t *e) {
+            tg_settings_open = true;
+            tg_request_ui_refresh();
+        }, LV_EVENT_CLICKED, NULL);
+        lv_obj_t *sl = lv_label_create(b_set);
+        lv_label_set_text(sl, web_tr("Server / Bot Settings", "Настройки / Сервер / Бот", "Налаштування / Сервер", "Einstellungen"));
+        lv_obj_set_style_text_font(sl, &lv_font_montserrat_12, 0);
+        lv_obj_set_style_text_color(sl, lv_color_hex(tg_in_txt), 0);
+        lv_obj_center(sl);
         return;
     }
 

@@ -14,6 +14,9 @@ extern bool light_ui_mode;
 extern int current_lang;
 extern void clear_app_container();
 extern void set_settings_bg(bool enable);
+extern bool is_gallery_pin_set();
+extern void open_gallery_pin_action();
+extern bool request_gallery_unlock_for_path(bool is_sd, const String &full_path);
 
 static lgfx::LGFX_Sprite *g_view_sprite = NULL;
 static lv_img_dsc_t g_view_img_dsc;
@@ -593,7 +596,7 @@ inline void delete_current_gallery_item() {
 
 inline void load_gallery_app();
 
-void open_gallery_at_path(bool is_sd, const String &full_path) {
+inline void open_gallery_at_path_unlocked(bool is_sd, const String &full_path) {
     collect_gallery_files();
     String target = String(is_sd ? "sd:" : "int:") + full_path;
     for (int i = 0; i < g_gallery_count; i++) {
@@ -603,6 +606,11 @@ void open_gallery_at_path(bool is_sd, const String &full_path) {
         }
     }
     load_gallery_app();
+}
+
+void open_gallery_at_path(bool is_sd, const String &full_path) {
+    if (request_gallery_unlock_for_path(is_sd, full_path)) return;
+    open_gallery_at_path_unlocked(is_sd, full_path);
 }
 
 inline void load_gallery_app() {
@@ -628,11 +636,29 @@ inline void load_gallery_app() {
                           g_gallery_count > 0 ? (g_gallery_index + 1) : 0, g_gallery_count);
     lv_obj_set_style_text_font(hdr, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(hdr, lv_color_hex(fg_c), 0);
+    lv_label_set_long_mode(hdr, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(hdr, 92);
     lv_obj_set_pos(hdr, 8, 6);
 
+    bool gal_pin_on = is_gallery_pin_set();
+    lv_obj_t *pin_b = lv_btn_create(app_container);
+    lv_obj_set_size(pin_b, 26, 24);
+    lv_obj_set_pos(pin_b, 102, 4);
+    lv_obj_set_style_bg_color(pin_b, lv_color_hex(gal_pin_on ? 0x2563EB : btn_c), 0);
+    lv_obj_set_style_radius(pin_b, 6, 0);
+    lv_obj_set_style_shadow_width(pin_b, 0, 0);
+    lv_obj_add_event_cb(pin_b, [](lv_event_t *e) {
+        open_gallery_pin_action();
+    }, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *pin_l = lv_label_create(pin_b);
+    lv_label_set_text(pin_l, LV_SYMBOL_EYE_CLOSE);
+    lv_obj_set_style_text_font(pin_l, &lv_font_montserrat_12, 0);
+    lv_obj_set_style_text_color(pin_l, lv_color_hex(gal_pin_on ? 0xFFFFFF : fg_c), 0);
+    lv_obj_center(pin_l);
+
     lv_obj_t *del_b = lv_btn_create(app_container);
-    lv_obj_set_size(del_b, 34, 24);
-    lv_obj_set_pos(del_b, 124, 4);
+    lv_obj_set_size(del_b, 30, 24);
+    lv_obj_set_pos(del_b, 132, 4);
     lv_obj_set_style_bg_color(del_b, lv_color_hex(0xB91C1C), 0);
     lv_obj_set_style_radius(del_b, 6, 0);
     lv_obj_set_style_shadow_width(del_b, 0, 0);
@@ -647,8 +673,8 @@ inline void load_gallery_app() {
     lv_obj_center(dl);
 
     lv_obj_t *prev_b = lv_btn_create(app_container);
-    lv_obj_set_size(prev_b, 34, 24);
-    lv_obj_set_pos(prev_b, 162, 4);
+    lv_obj_set_size(prev_b, 30, 24);
+    lv_obj_set_pos(prev_b, 166, 4);
     lv_obj_set_style_bg_color(prev_b, lv_color_hex(btn_c), 0);
     lv_obj_set_style_radius(prev_b, 6, 0);
     lv_obj_set_style_shadow_width(prev_b, 0, 0);
@@ -664,7 +690,7 @@ inline void load_gallery_app() {
     lv_obj_center(pl);
 
     lv_obj_t *next_b = lv_btn_create(app_container);
-    lv_obj_set_size(next_b, 34, 24);
+    lv_obj_set_size(next_b, 32, 24);
     lv_obj_set_pos(next_b, 200, 4);
     lv_obj_set_style_bg_color(next_b, lv_color_hex(btn_c), 0);
     lv_obj_set_style_radius(next_b, 6, 0);
